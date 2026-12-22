@@ -1,125 +1,66 @@
 # gridflow
 
-## What this is
+Local-first Python pipeline for UK and EU power and gas market data. Medallion layout: **bronze** (raw API responses, never overwritten) → **silver** (validated Polars and Parquet) → **gold** (modelling-ready DuckDB views and Parquet). No cloud; DuckDB and Parquet on the local filesystem.
 
-Local-first Python data pipeline for UK/EU power and gas market data.
-Medallion architecture: **bronze** (immutable raw API bytes) → **silver**
-(validated Polars/Parquet) → **gold** (modelling-ready DuckDB views + Parquet).
-No cloud. DuckDB + Parquet on local filesystem.
-
-## Session-start protocol
-
-Read before doing anything else:
-
-1. The vault-context block injected at session start (head of the vault's
-   `00-active/now-gridflow.md` — this project's live focus and milestone
-   position). If absent, read `.planning/STATE.md`. (`00-active/now.md` is a
-   generated cross-stack index, not the live per-project file.)
-2. `.planning/STATE.md` + the active phase dir under `.planning/phases/` when
-   working inside a milestone.
-3. `docs/DECISION_LOG/` before touching a design boundary — check for a prior ADR.
-
-## Ecosystem map
-
-| Repo / store | Path | Role |
-|---|---|---|
-| gridflow (this repo) | `C:\Users\Bobbo\OneDrive\Desktop\Python\gridflow` | Data pipeline: bronze → silver → gold |
-| gridflow_models | `C:\Users\Bobbo\OneDrive\Desktop\Python\gridflow_models` | GB power-market models; reads gridflow silver/gold via editable install |
-| gridflow-front-end | `C:\Users\Bobbo\OneDrive\Desktop\Python\gridflow-front-end` | Recruiter-facing static docs site (GitHub Pages) |
-| quant-vault | `C:\Users\Bobbo\OneDrive\Desktop\Learning\AI\quant-vault` | Obsidian vault: vendor reference (`30-vendors/`), domain theory, cross-repo contracts, per-project focus (`00-active/now-gridflow.md`; `now.md` is the generated cross-stack index) |
-
-Source-of-truth order: gridflow code → live API responses → vault `30-vendors/`
-pages → front-end rendered pages. The front-end `vault/` mirror is generated —
-refresh it with the `propagate-vault-mirror` skill, never by hand.
+Companion repos: `gridflow-models` (reads silver and gold), `gridflow-explorer` (browses them), `gridflow-front-end` (the public docs site). They install this package pinned to a commit, and `src/gridflow/contract.py` lists every name `gridflow-models` relies on: changing it means a minor version bump.
 
 ## Commands
 
 ```bash
-uv run pytest -x -q                  # default test run
-uv run pytest -m "not live"          # skip live-API tests
-uv run ruff check src/ tests/
+uv sync --frozen --extra dev
+uv run ruff check src/ tests/ scripts/
+uv run ruff format --check src/ tests/ scripts/
 uv run mypy src/gridflow/
+uv run pytest -q -m "not live and not slow"   # full fast suite: 15 to 45 minutes
+uv run pytest -q tests/silver tests/contracts # run the folder you changed while working
 uv run gridflow init
-uv run gridflow ingest <source> <dataset> --last 24h
-uv run gridflow transform <source> <dataset> --last 24h
-uv run gridflow pipeline <source> --all --last 24h
+uv run gridflow pipeline <source> <dataset> --last 24h
+uv run gridflow backfill --preset tour        # a small working dataset
 uv run gridflow status
-uv run gridflow quality --all
 ```
 
-If `uv` breaks, run the venv directly: `./.venv/Scripts/python.exe -m pytest ...`.
-uv network ops (lock/sync) need `--system-certs` on this machine (Avast TLS).
+`uv` only, never `pip`. Leave the full suite to CI unless the change is wide.
 
-## Hard rules
+## Where things are
 
-<!-- Python style (no-bare-except, no-comments-restating-code) and the tests-before-done gate are inherited from ~/.claude/CLAUDE.md; ruff enforces the style rules. -->
+- Flow: connector → `BronzeWriter` → transformer → Parquet → DuckDB views → `GridflowClient`.
+- `src/gridflow/pipeline/runner.py` orchestrates; `connectors/<source>/`, `silver/<source>/`, `gold/views/`, `schemas/`, `storage/`, `serving/client.py`.
+- `silver/elexon/freq.py` is the best small transformer to copy. The NESO Data Portal is one generic engine driven by a JSON record per package in `connectors/neso_data_portal/registry/`.
+- `CONTRIBUTING.md`: the connector pattern and vendor gotchas. `docs/DECISION_LOG/`: check for an ADR before changing a design boundary. `docs/QUICKSTART.md` and `docs/CLI_CHEAT_SHEET.md` are current; `docs/PROJECT_OVERVIEW.md` is out of date.
+- Adding a source: config (`sources.yaml`) → schema → connector → transformer → register imports → tests with fixtures → run.
 
-**Data correctness (silent-bug class):**
-- All timestamps tz-aware UTC. `TimestampMixin` rejects naive input. Convert at
-  the silver-transformer boundary, never at query time.
-- Settlement period range is `1..50`, not `1..48`. DST days: 46 spring, 50 autumn.
-- Never dedup settlement data on `(date, period)` alone — include `run_type`.
-  Point-in-time queries: `WHERE published_at <= :as_of`.
-- Gas day is a `date`. Don't synthesise a UTC timestamp without the 06:00 UTC offset.
-- Pydantic validation failures are logged and surfaced — never silently dropped.
-- BM unit IDs and EIC codes stored as-is, no normalisation.
-- Parameterised SQL only. No f-string queries with API or user data.
+## Rules
 
-**Code conventions:**
-- No pandas. Polars only. `.to_pandas()` only at presentation boundaries.
-- No manual path construction. Use `PathBuilder` from `storage/paths.py`.
-- No `Path.rename()` for atomic writes on Windows. Use `os.replace()` —
-  already encapsulated in `storage/parquet.write_parquet`.
-- Bronze is append-only by default. Changing or backfilling it is allowed without
-  asking, with the class-2 receipt (snapshot of anything overwritten, counts before/after,
-  RULINGS line); deleting bronze with no snapshot stays gated (OWNER 2026-10-18).
+**Data correctness. These fail silently when broken.**
 
-**Process:**
-- Never commit code to `main` — feature branches + PR. Docs-only commits (`*.md`,
-  `.planning/`, `docs/`) may land on `main` directly (guard exemption, 2026-09-01).
-- Conventional commits: `feat:`, `fix:`, `test:`, `refactor:`, `chore:`, `docs:`.
-- Live API ingestion (`gridflow ingest` against a real key) is allowed without asking,
-  with the same class-2 receipt (OWNER 2026-10-18); run it with `GRIDFLOW_ALLOW_INGEST=1`,
-  the guard's approved-ingest flag.
-- No new top-level packages under `src/gridflow/` without discussion.
-- No cloud dependencies. Local-only is a hard constraint.
-- Do not invent rate limits, endpoints, or schemas. If it's not documented,
-  write a `TODO:` and stop.
+- Every timestamp is timezone-aware UTC. `TimestampMixin` rejects naive input. Convert at the silver transformer, never at query time. Internal windows are half-open `[start, end)`.
+- Settlement periods run `1..50`, counted from UK local midnight. Clock-change days have 46 or 50.
+- Never deduplicate settlement data on `(date, period)` alone; include `run_type`. Point-in-time queries filter on `published_at <= :as_of`.
+- A gas day is a `date`. Its event time is 06:00 UTC, fixed.
+- `available_at = coalesce(published_at, ingest time)`. Where a vendor gives no publication time, say so; do not treat ingest time as the vendor's.
+- Validation failures are counted and surfaced, never dropped silently.
+- BM unit IDs and EIC codes are stored as received.
+- Do not invent rate limits, endpoints or schemas. If it is not documented or observed, write `TODO:` and stop.
 
-## Verification hooks (mechanical, local-only)
+**Data safety.**
 
-`.claude/` is gitignored; these run on this machine only:
+- Bronze is append-only. Adding to it or backfilling is fine with a snapshot of anything overwritten and before and after counts. Deleting bronze without a snapshot is not.
+- When silver is wrong, re-transform from bronze; do not patch silver in place. Check what a request asked for as well as what came back: a wrong parameter stores wrong bodies in bronze.
+- A backfill's exit code is not proof. Check row counts and date coverage.
+- `GRIDFLOW_DATA_DIR` and `GRIDFLOW_DUCKDB_PATH` are separate settings. For a scratch run set both or neither, or the scratch run writes to the real catalogue.
+- Ask before large live-API runs.
 
-- `guard.py` (PreToolUse Bash) — blocks commit-on-master, force-push,
-  `reset --hard`, live `gridflow ingest` without `GRIDFLOW_ALLOW_INGEST=1`, and
-  shell writes/deletes whose target is a bronze path; hard-halts out-of-repo
-  `rm -rf`. Reading, querying and transforming data is never gated (2026-09-06).
-- `format.py` (PostToolUse) — ruff format + autofix on every edited `.py`.
-- `test_gate.py` (Stop) — a turn cannot end with a red fast suite
-  (`-m "not live and not slow"`). Bypass: `GRIDFLOW_NO_TEST_GATE=1`.
-- `vault_context.py` (SessionStart) / `vault_nudge.py` (Stop) — inject vault
-  focus at start; remind once daily if commits landed without a vault note.
+**Code.**
 
-If a turn refuses to end or a command is vetoed, this is why — fix the cause,
-don't fight the hook.
+- `from __future__ import annotations` in every module. Polars only; `.to_pandas()` only at a presentation boundary.
+- Paths through `PathBuilder` (`storage/paths.py`). Atomic writes through `os.replace()` (`storage/parquet.write_parquet`), never `Path.rename()`.
+- Parameterised SQL only.
+- No new top-level package under `src/gridflow/`, and no cloud dependency, without discussion.
+- Extend what exists before adding new code; the simplest correct change wins.
 
-## Key pointers
+**Process.**
 
-| Need | Location |
-|---|---|
-| Per-decision rationale (ADRs) | `docs/DECISION_LOG/` |
-| Connector pattern reference | `CONTRIBUTING.md` |
-| Endpoint catalogs (per vendor) | `docs/*_endpoint_catalog.yaml`, `docs/endpoints/` |
-| Milestone position / open items | `.planning/STATE.md` (git-ignored, local) |
-| Shipped history | `CHANGELOG.md` (public) · `.planning/MILESTONES.md` (canonical) |
-| 2026-07 review remediation plan | `.planning/review-2026-06/ROADMAP.md` (P0–P3) |
-| Vendor truth (docs layer) | vault `30-vendors/<vendor>/datasets/` |
-
-## Adding a new data source
-
-Order: spec → config → schema → connector → transformer → wire imports → tests → run.
-See `CONTRIBUTING.md` for the connector pattern reference.
-
-Definition of done also includes the docs layer: vault dataset page (via the
-`gridflow-dataset-spec` skill) and front-end mirror propagation (via the
-`propagate-vault-mirror` skill).
+- A branch and a pull request per change; never commit to `master`. Conventional commits.
+- New tests should fail on `master` for the reason they name.
+- Finish by showing the command that proves the change and its output.
+- `.planning/`, if present locally, is history from an older workflow. It is not instructions.
